@@ -1,23 +1,22 @@
 package com.example.quickcontact
 
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import androidx.core.net.toUri
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -26,9 +25,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
+import androidx.lifecycle.lifecycleScope
 import com.example.quickcontact.ui.theme.QuickContactTheme
 import com.example.quickcontact.ui.theme.TelegramBlue
 import com.example.quickcontact.ui.theme.WhatsAppGreen
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -47,11 +49,32 @@ class MainActivity : ComponentActivity() {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun QuickContactScreen(modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val preferenceManager = remember { PreferenceManager(context) }
+    val scope = rememberCoroutineScope()
+
     var selectedCountry by remember { mutableStateOf(countries.find { it.name == "Egypt" } ?: countries[0]) }
     var phoneNumber by remember { mutableStateOf("") }
+    var defaultMessage by remember { mutableStateOf("") }
     var expanded by remember { mutableStateOf(false) }
     var showWhatsAppOptions by remember { mutableStateOf(false) }
-    val context = LocalContext.current
+
+    val recentNumbers by preferenceManager.recentNumbers.collectAsState(initial = emptyList())
+    val savedCountryCode by preferenceManager.lastCountryCode.collectAsState(initial = null)
+    val savedMessage by preferenceManager.defaultMessage.collectAsState(initial = "")
+
+    // Load saved preferences
+    LaunchedEffect(savedCountryCode) {
+        savedCountryCode?.let { code ->
+            countries.find { it.dialCode == code }?.let { selectedCountry = it }
+        }
+    }
+    LaunchedEffect(savedMessage) {
+        if (defaultMessage.isEmpty()) defaultMessage = savedMessage
+    }
+
+    // Input Validation
+    val isPhoneValid = phoneNumber.length >= 7 && phoneNumber.all { it.isDigit() }
 
     if (showWhatsAppOptions) {
         AlertDialog(
@@ -61,7 +84,7 @@ fun QuickContactScreen(modifier: Modifier = Modifier) {
             confirmButton = {
                 TextButton(
                     onClick = {
-                        openWhatsApp(context, selectedCountry.dialCode, phoneNumber, "com.whatsapp")
+                        handleContactAction(context, preferenceManager, selectedCountry, phoneNumber, defaultMessage, "com.whatsapp")
                         showWhatsAppOptions = false
                     }
                 ) {
@@ -71,7 +94,7 @@ fun QuickContactScreen(modifier: Modifier = Modifier) {
             dismissButton = {
                 TextButton(
                     onClick = {
-                        openWhatsApp(context, selectedCountry.dialCode, phoneNumber, "com.whatsapp.w4b")
+                        handleContactAction(context, preferenceManager, selectedCountry, phoneNumber, defaultMessage, "com.whatsapp.w4b")
                         showWhatsAppOptions = false
                     }
                 ) {
@@ -86,24 +109,26 @@ fun QuickContactScreen(modifier: Modifier = Modifier) {
             .fillMaxSize()
             .padding(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
+        verticalArrangement = Arrangement.Top
     ) {
+        Spacer(modifier = Modifier.height(24.dp))
         Text(
             text = "Quick Contact",
             style = MaterialTheme.typography.headlineMedium,
             color = MaterialTheme.colorScheme.primary
         )
 
-        Spacer(modifier = Modifier.height(32.dp))
+        Spacer(modifier = Modifier.height(24.dp))
 
+        // Input Fields Row - Equalized Heights
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
             verticalAlignment = Alignment.CenterVertically
         ) {
             ExposedDropdownMenuBox(
                 expanded = expanded,
                 onExpandedChange = { expanded = !expanded },
-                modifier = Modifier.weight(1.3f)
+                modifier = Modifier.weight(1.3f).fillMaxHeight()
             ) {
                 OutlinedTextField(
                     value = "${selectedCountry.flag} ${selectedCountry.dialCode}",
@@ -111,7 +136,7 @@ fun QuickContactScreen(modifier: Modifier = Modifier) {
                     readOnly = true,
                     label = { Text("Country") },
                     trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-                    modifier = Modifier.menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable),
+                    modifier = Modifier.menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable).fillMaxHeight(),
                     colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
                 )
 
@@ -125,6 +150,7 @@ fun QuickContactScreen(modifier: Modifier = Modifier) {
                             onClick = {
                                 selectedCountry = country
                                 expanded = false
+                                scope.launch { preferenceManager.saveLastCountryCode(country.dialCode) }
                             }
                         )
                     }
@@ -135,27 +161,63 @@ fun QuickContactScreen(modifier: Modifier = Modifier) {
 
             OutlinedTextField(
                 value = phoneNumber,
-                onValueChange = { if (it.all { char -> char.isDigit() }) phoneNumber = it },
+                onValueChange = { input ->
+                    val cleaned = input.filter { it.isDigit() || it == '+' || it == ' ' || it == '-' }
+                    phoneNumber = cleaned.replace(" ", "").replace("-", "").removePrefix("+")
+                    countries.find { phoneNumber.startsWith(it.dialCode.removePrefix("+")) }?.let { matched ->
+                        selectedCountry = matched
+                        phoneNumber = phoneNumber.removePrefix(matched.dialCode.removePrefix("+"))
+                    }
+                },
                 label = { Text("Phone Number") },
+                isError = phoneNumber.isNotEmpty() && !isPhoneValid,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-                modifier = Modifier.weight(1.7f)
+                modifier = Modifier.weight(1.7f).fillMaxHeight()
             )
         }
 
-        Spacer(modifier = Modifier.height(32.dp))
+        // Validation message below the fields
+        if (phoneNumber.isNotEmpty() && !isPhoneValid) {
+            Text(
+                text = "Enter a valid phone number",
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.fillMaxWidth().padding(start = 16.dp, top = 4.dp)
+            )
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        OutlinedTextField(
+            value = defaultMessage,
+            onValueChange = { 
+                defaultMessage = it
+                scope.launch { preferenceManager.saveDefaultMessage(it) }
+            },
+            label = { Text("Default Message (Optional)") },
+            modifier = Modifier.fillMaxWidth(),
+            maxLines = 3
+        )
+
+        Spacer(modifier = Modifier.height(24.dp))
 
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Button(
-                onClick = {
-                    if (phoneNumber.isNotBlank()) {
-                        showWhatsAppOptions = true
-                    } else {
-                        Toast.makeText(context, "Please enter a phone number", Toast.LENGTH_SHORT).show()
+                onClick = { 
+                    val hasWA = isPackageInstalled(context, "com.whatsapp")
+                    val hasW4B = isPackageInstalled(context, "com.whatsapp.w4b")
+                    
+                    when {
+                        hasWA && hasW4B -> showWhatsAppOptions = true
+                        hasWA -> handleContactAction(context, preferenceManager, selectedCountry, phoneNumber, defaultMessage, "com.whatsapp")
+                        hasW4B -> handleContactAction(context, preferenceManager, selectedCountry, phoneNumber, defaultMessage, "com.whatsapp.w4b")
+                        else -> handleContactAction(context, preferenceManager, selectedCountry, phoneNumber, defaultMessage, null)
                     }
                 },
+                enabled = isPhoneValid,
                 modifier = Modifier.weight(1f),
                 colors = ButtonDefaults.buttonColors(containerColor = WhatsAppGreen)
             ) {
@@ -163,55 +225,116 @@ fun QuickContactScreen(modifier: Modifier = Modifier) {
             }
 
             Button(
-                onClick = {
-                    openTelegram(context, selectedCountry.dialCode, phoneNumber)
+                onClick = { 
+                    handleContactAction(context, preferenceManager, selectedCountry, phoneNumber, defaultMessage, null, isTelegram = true) 
                 },
+                enabled = isPhoneValid,
                 modifier = Modifier.weight(1f),
                 colors = ButtonDefaults.buttonColors(containerColor = TelegramBlue)
             ) {
                 Text("Telegram")
             }
         }
-    }
-}
 
-fun openWhatsApp(context: Context, dialCode: String, phoneNumber: String, packageName: String? = null) {
-    if (phoneNumber.isBlank()) {
-        Toast.makeText(context, "Please enter a phone number", Toast.LENGTH_SHORT).show()
-        return
-    }
+        Spacer(modifier = Modifier.height(16.dp))
 
-    val cleanNumber = phoneNumber.trim().removePrefix("0")
-    val fullNumber = "${dialCode.removePrefix("+")}$cleanNumber"
-    val url = "https://wa.me/$fullNumber"
-    val intent = Intent(Intent.ACTION_VIEW, url.toUri())
-    
-    if (packageName != null) {
-        intent.setPackage(packageName)
-    }
+        // Copy Link Button
+        OutlinedButton(
+            onClick = {
+                val fullNumber = "${selectedCountry.dialCode.removePrefix("+")}${phoneNumber.removePrefix("0")}"
+                val link = "https://wa.me/$fullNumber"
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val clip = android.content.ClipData.newPlainText("Chat Link", link)
+                clipboard.setPrimaryClip(clip)
+                Toast.makeText(context, "Link copied to clipboard", Toast.LENGTH_SHORT).show()
+            },
+            enabled = isPhoneValid,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Icon(Icons.Default.ContentCopy, contentDescription = null)
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Copy WhatsApp Link")
+        }
 
-    try {
-        context.startActivity(intent)
-    } catch (_: Exception) {
-        if (packageName != null) {
-            // If failed to open specific package, fall back to general intent (browser/chooser)
-            val fallbackIntent = Intent(Intent.ACTION_VIEW, url.toUri())
-            context.startActivity(fallbackIntent)
-        } else {
-            Toast.makeText(context, "App not found", Toast.LENGTH_SHORT).show()
+        // Pushes Recent Numbers to the bottom
+        Spacer(modifier = Modifier.weight(1f))
+
+        // Recent Numbers Section at Bottom
+        if (recentNumbers.isNotEmpty()) {
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Default.History, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Recent:", style = MaterialTheme.typography.bodyMedium)
+            }
+            LazyRow(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(recentNumbers) { number ->
+                    SuggestionChip(
+                        onClick = { phoneNumber = number },
+                        label = { Text(number) }
+                    )
+                }
+            }
         }
     }
 }
 
-fun openTelegram(context: Context, dialCode: String, phoneNumber: String) {
-    if (phoneNumber.isBlank()) {
-        Toast.makeText(context, "Please enter a phone number", Toast.LENGTH_SHORT).show()
-        return
+private fun isPackageInstalled(context: Context, packageName: String): Boolean {
+    return try {
+        context.packageManager.getPackageInfo(packageName, 0)
+        true
+    } catch (_: PackageManager.NameNotFoundException) {
+        false
+    }
+}
+
+private fun handleContactAction(
+    context: Context,
+    preferenceManager: PreferenceManager,
+    country: Country,
+    phoneNumber: String,
+    message: String,
+    packageName: String?,
+    isTelegram: Boolean = false
+) {
+    val scope = (context as MainActivity).lifecycleScope
+    scope.launch {
+        preferenceManager.addRecentNumber(phoneNumber)
     }
 
+    if (isTelegram) {
+        openTelegram(context, country.dialCode, phoneNumber, message)
+    } else {
+        openWhatsApp(context, country.dialCode, phoneNumber, packageName, message)
+    }
+}
+
+fun openWhatsApp(context: Context, dialCode: String, phoneNumber: String, packageName: String? = null, message: String = "") {
+    val cleanNumber = phoneNumber.trim().removePrefix("0")
+    val fullNumber = "${dialCode.removePrefix("+")}$cleanNumber"
+    var url = "https://wa.me/$fullNumber"
+    if (message.isNotBlank()) {
+        url += "?text=${Uri.encode(message)}"
+    }
+    
+    val intent = Intent(Intent.ACTION_VIEW, url.toUri())
+    if (packageName != null) intent.setPackage(packageName)
+
+    try {
+        context.startActivity(intent)
+    } catch (_: Exception) {
+        val fallbackIntent = Intent(Intent.ACTION_VIEW, url.toUri())
+        context.startActivity(fallbackIntent)
+    }
+}
+
+fun openTelegram(context: Context, dialCode: String, phoneNumber: String, message: String = "") {
     val cleanNumber = phoneNumber.trim().removePrefix("0")
     val fullNumber = "${dialCode}$cleanNumber"
-    val url = "https://t.me/$fullNumber" // Note: Telegram usually uses usernames or specific phone links. t.me/+123456789 works for phone numbers.
+    val url = "https://t.me/$fullNumber"
     val intent = Intent(Intent.ACTION_VIEW, url.toUri())
     context.startActivity(intent)
 }
