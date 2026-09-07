@@ -1,5 +1,6 @@
 package com.example.quickcontact
 
+import android.Manifest
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -8,13 +9,17 @@ import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material3.*
@@ -22,11 +27,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import androidx.lifecycle.lifecycleScope
+import com.example.quickcontact.ui.theme.DialColor
 import com.example.quickcontact.ui.theme.QuickContactTheme
 import com.example.quickcontact.ui.theme.TelegramBlue
 import com.example.quickcontact.ui.theme.WhatsAppGreen
@@ -51,7 +60,16 @@ class MainActivity : ComponentActivity() {
 fun QuickContactScreen(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val preferenceManager = remember { PreferenceManager(context) }
+    val autoRedialManager = remember { AutoRedialManager(context) }
     val scope = rememberCoroutineScope()
+
+    DisposableEffect(Unit) {
+        onDispose {
+            autoRedialManager.cleanup()
+        }
+    }
+
+    val redialState by autoRedialManager.state.collectAsState()
 
     var selectedCountry by remember { mutableStateOf(countries.find { it.name == "Egypt" } ?: countries[0]) }
     var phoneNumber by remember { mutableStateOf("") }
@@ -62,6 +80,21 @@ fun QuickContactScreen(modifier: Modifier = Modifier) {
     val recentNumbers by preferenceManager.recentNumbers.collectAsState(initial = emptyList())
     val savedCountryCode by preferenceManager.lastCountryCode.collectAsState(initial = null)
     val savedMessage by preferenceManager.defaultMessage.collectAsState(initial = "")
+
+    // Permission launcher for Direct Calling and Call State listening
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        val callGranted = permissions[Manifest.permission.CALL_PHONE] ?: false
+        val stateGranted = permissions[Manifest.permission.READ_PHONE_STATE] ?: false
+        if (callGranted) {
+            val fullNumber = "${selectedCountry.dialCode}${phoneNumber.removePrefix("0")}"
+            scope.launch { preferenceManager.addRecentNumber(phoneNumber) }
+            autoRedialManager.startDialSession(fullNumber)
+        } else {
+            Toast.makeText(context, "Call permission is required to dial directly.", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     // Load saved preferences
     LaunchedEffect(savedCountryCode) {
@@ -201,9 +234,10 @@ fun QuickContactScreen(modifier: Modifier = Modifier) {
 
         Spacer(modifier = Modifier.height(24.dp))
 
+        // Three Action Buttons: WhatsApp, Telegram, DIAL
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(16.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Button(
                 onClick = { 
@@ -219,9 +253,10 @@ fun QuickContactScreen(modifier: Modifier = Modifier) {
                 },
                 enabled = isPhoneValid,
                 modifier = Modifier.weight(1f),
-                colors = ButtonDefaults.buttonColors(containerColor = WhatsAppGreen)
+                colors = ButtonDefaults.buttonColors(containerColor = WhatsAppGreen),
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp)
             ) {
-                Text("WhatsApp")
+                Text("WhatsApp", maxLines = 1)
             }
 
             Button(
@@ -230,13 +265,42 @@ fun QuickContactScreen(modifier: Modifier = Modifier) {
                 },
                 enabled = isPhoneValid,
                 modifier = Modifier.weight(1f),
-                colors = ButtonDefaults.buttonColors(containerColor = TelegramBlue)
+                colors = ButtonDefaults.buttonColors(containerColor = TelegramBlue),
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp)
             ) {
-                Text("Telegram")
+                Text("Telegram", maxLines = 1)
+            }
+
+            Button(
+                onClick = {
+                    val fullNumber = "${selectedCountry.dialCode}${phoneNumber.removePrefix("0")}"
+                    val hasCallPermission = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+                    val hasStatePermission = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+
+                    if (hasCallPermission && hasStatePermission) {
+                        scope.launch { preferenceManager.addRecentNumber(phoneNumber) }
+                        autoRedialManager.startDialSession(fullNumber)
+                    } else {
+                        permissionLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.CALL_PHONE,
+                                Manifest.permission.READ_PHONE_STATE
+                            )
+                        )
+                    }
+                },
+                enabled = isPhoneValid,
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.buttonColors(containerColor = DialColor),
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp)
+            ) {
+                Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("DIAL", maxLines = 1)
             }
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
+        Spacer(modifier = Modifier.height(12.dp))
 
         // Copy Link Button
         OutlinedButton(
@@ -254,6 +318,63 @@ fun QuickContactScreen(modifier: Modifier = Modifier) {
             Icon(Icons.Default.ContentCopy, contentDescription = null)
             Spacer(modifier = Modifier.width(8.dp))
             Text("Copy WhatsApp Link")
+        }
+
+        // Auto Redial Status Card
+        if (redialState.isActive || redialState.statusMessage.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(16.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (redialState.isActive) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
+                ),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (redialState.isActive) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Text(
+                            text = if (redialState.isActive) "Auto Redial Active" else "Auto Redial Status",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    Text(
+                        text = redialState.statusMessage,
+                        style = MaterialTheme.typography.bodyMedium,
+                        textAlign = TextAlign.Center
+                    )
+
+                    if (redialState.isActive) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        OutlinedButton(
+                            onClick = { autoRedialManager.cancelRedial() },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                        ) {
+                            Icon(Icons.Default.CallEnd, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Cancel Auto Redial")
+                        }
+                    }
+                }
+            }
         }
 
         // Pushes Recent Numbers to the bottom

@@ -12,3 +12,4 @@ val Pink40 = Color(0xFF7D5260)
 
 val WhatsAppGreen = Color(0xFF25D366)
 val TelegramBlue = Color(0xFF24A1DE)
+val DialColor = Color(0xFF00897B)
