@@ -201,6 +201,52 @@ fun QuickContactScreen(modifier: Modifier = Modifier) {
         )
     }
 
+    // Auto Redial Confirmation Dialog
+    if (redialState.showConfirmationDialog) {
+        AlertDialog(
+            onDismissRequest = { autoRedialManager.dismissConfirmationDialog() },
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Call,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(24.dp)
+                    )
+                    Text(
+                        text = "إعادة الاتصال التلقائي",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            text = {
+                Text(
+                    text = "تعذر إتمام الاتصال بالرقم (الخط مغلق، مشغول، أو خارج التغطية).\n\nهل ترغب في بدء إعادة الاتصال التلقائي (Auto Redial) بمعدل محاولة كل 10 ثوانٍ؟",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { autoRedialManager.confirmAndStartRedial() },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary)
+                ) {
+                    Text("نعم، أعد الاتصال")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = { autoRedialManager.dismissConfirmationDialog() }
+                ) {
+                    Text("إلغاء")
+                }
+            }
+        )
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()

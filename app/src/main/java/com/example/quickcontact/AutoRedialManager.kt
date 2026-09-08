@@ -27,13 +27,16 @@ data class AutoRedialState(
     val maxAttempts: Int = 5,
     val isCountingDown: Boolean = false,
     val remainingSeconds: Int = 0,
-    val statusMessage: String = ""
+    val statusMessage: String = "",
+    val showConfirmationDialog: Boolean = false,
+    val pendingFailureReason: String = ""
 )
 
 data class CallOutcome(
     val duration: Long,
     val subscriptionId: Int?,
-    val subscriptionComponentName: String?
+    val subscriptionComponentName: String?,
+    val disconnectCause: Int? = null
 )
 
 class AutoRedialManager(private val context: Context) {
@@ -111,7 +114,9 @@ class AutoRedialManager(private val context: Context) {
             maxAttempts = 5,
             isCountingDown = false,
             remainingSeconds = 0,
-            statusMessage = ""
+            statusMessage = "",
+            showConfirmationDialog = false,
+            pendingFailureReason = ""
         )
 
         performDial(fullNumber)
@@ -176,13 +181,15 @@ class AutoRedialManager(private val context: Context) {
                 if (lastState == TelephonyManager.CALL_STATE_OFFHOOK || hasGoneOffhook) {
                     hasGoneOffhook = false
                     val sinceTime = dialStartTime
+                    val totalCallDurationMs = System.currentTimeMillis() - sinceTime
 
                     // Inspect the actual call result and used SIM from CallLog
                     scope.launch {
                         delay(1200L) // Allow system Telecom to commit CallLog entry
                         val outcome = getLatestOutgoingCallInfo(sinceTime)
                         val duration = outcome?.duration
-                        Log.d(TAG, "Call ended. Duration: $duration s, SIM subscriptionId: ${outcome?.subscriptionId}")
+                        val disconnectCause = outcome?.disconnectCause
+                        Log.d(TAG, "Call ended. Duration: $duration s, DisconnectCause: $disconnectCause, ElapsedMs: $totalCallDurationMs, SIM: ${outcome?.subscriptionId}")
 
                         // Remember the SIM used in attempt 1 for subsequent redials
                         if (outcome?.subscriptionId != null) {
@@ -203,17 +210,44 @@ class AutoRedialManager(private val context: Context) {
                                 statusMessage = "Call connected successfully ($duration s)."
                             )
                         } else {
-                            // Call was NOT answered (busy, closed line, unreachable, rejected, dropped)
-                            val current = _state.value.currentAttempt.coerceAtLeast(1)
-                            if (current < _state.value.maxAttempts) {
-                                startCountdown(_state.value.phoneNumber, current + 1)
-                            } else {
+                            // Check if call was manually ended by user before connection:
+                            // In Android Telecom: DisconnectCause.CANCELED = 1, DisconnectCause.LOCAL = 2
+                            val isUserCancelled = (disconnectCause == 1 || disconnectCause == 2)
+
+                            if (isUserCancelled) {
+                                // User cancelled the call intentionally -> DO NOT trigger Auto Redial
+                                Log.d(TAG, "Call was terminated by user. Suppressing auto-redial.")
                                 isSessionActive = false
                                 AutoRedialService.stopService(context)
                                 _state.value = AutoRedialState(
                                     isActive = false,
-                                    statusMessage = "Auto Redial stopped: 5 attempts failed."
+                                    statusMessage = "Call cancelled by user."
                                 )
+                            } else {
+                                // Call failed due to unreachable, busy, closed phone, or network drop
+                                val current = _state.value.currentAttempt.coerceAtLeast(1)
+                                if (current == 1) {
+                                    // First attempt failed -> Ask user permission via popup dialog before starting Auto Redial
+                                    isSessionActive = false
+                                    AutoRedialService.stopService(context)
+                                    _state.value = _state.value.copy(
+                                        isActive = false,
+                                        isCountingDown = false,
+                                        showConfirmationDialog = true,
+                                        pendingFailureReason = "Line is busy, closed, or out of service",
+                                        statusMessage = "Call failed (unreachable/busy). Awaiting redial confirmation..."
+                                    )
+                                } else if (current < _state.value.maxAttempts) {
+                                    // Subsequent redial attempts already confirmed -> continue countdown
+                                    startCountdown(_state.value.phoneNumber, current + 1)
+                                } else {
+                                    isSessionActive = false
+                                    AutoRedialService.stopService(context)
+                                    _state.value = AutoRedialState(
+                                        isActive = false,
+                                        statusMessage = "Auto Redial stopped: 5 attempts failed."
+                                    )
+                                }
                             }
                         }
                     }
@@ -226,6 +260,20 @@ class AutoRedialManager(private val context: Context) {
         }
 
         lastState = newState
+    }
+
+    fun confirmAndStartRedial() {
+        val number = _state.value.phoneNumber
+        _state.value = _state.value.copy(
+            showConfirmationDialog = false,
+            isActive = true
+        )
+        isSessionActive = true
+        startCountdown(number, 2)
+    }
+
+    fun dismissConfirmationDialog() {
+        cancelRedial()
     }
 
     private suspend fun getLatestOutgoingCallInfo(sinceTime: Long): CallOutcome? = withContext(Dispatchers.IO) {
@@ -245,7 +293,8 @@ class AutoRedialManager(private val context: Context) {
                         CallLog.Calls.TYPE,
                         CallLog.Calls.DATE,
                         "subscription_id",
-                        "subscription_component_name"
+                        "subscription_component_name",
+                        "disconnect_cause"
                     ),
                     "${CallLog.Calls.TYPE} = ? AND ${CallLog.Calls.DATE} >= ?",
                     arrayOf(CallLog.Calls.OUTGOING_TYPE.toString(), (sinceTime - 10_000L).toString()),
@@ -256,12 +305,14 @@ class AutoRedialManager(private val context: Context) {
                         val durationCol = it.getColumnIndex(CallLog.Calls.DURATION)
                         val subIdCol = it.getColumnIndex("subscription_id")
                         val compNameCol = it.getColumnIndex("subscription_component_name")
+                        val discCauseCol = it.getColumnIndex("disconnect_cause")
 
                         val duration = if (durationCol != -1) it.getLong(durationCol) else 0L
                         val subId = if (subIdCol != -1 && !it.isNull(subIdCol)) it.getInt(subIdCol) else null
                         val compName = if (compNameCol != -1 && !it.isNull(compNameCol)) it.getString(compNameCol) else null
+                        val disconnectCause = if (discCauseCol != -1 && !it.isNull(discCauseCol)) it.getInt(discCauseCol) else null
 
-                        return@withContext CallOutcome(duration, subId, compName)
+                        return@withContext CallOutcome(duration, subId, compName, disconnectCause)
                     }
                 }
             } catch (e: Exception) {
